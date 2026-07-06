@@ -310,6 +310,23 @@ function methodistScope(user) {
   return user.role === "methodist";
 }
 
+// Роль завуча — керує школою (вчителі, учні, конкурси школи).
+const ZAVUCH_ROLES = ["zavuch", "admin", "system"];
+
+// Доступ до функцій завуча (завуч + привілейовані admin/system).
+function isZavuch(session) {
+  return (
+    session.step === "authorized" &&
+    session.user &&
+    ZAVUCH_ROLES.includes(session.user.role)
+  );
+}
+
+// Чи обмежувати вибірку лише власною школою завуча (admin/system бачать усе).
+function zavuchScope(user) {
+  return user.role === "zavuch";
+}
+
 // Опис кожного розділу: як отримати сторінку даних і як показати рядок.
 // Запити повторюють ті самі, що й адмінські ендпоінти в src/server.js.
 const ADMIN_SECTIONS = {
@@ -503,10 +520,20 @@ const methodistMenuKeyboard = Markup.keyboard([
   ["🚪 Вийти"],
 ]).resize();
 
+// Меню завуча — керування школою (вчителі, учні, конкурси школи)
+const zavuchMenuKeyboard = Markup.keyboard([
+  ["🏫 Моя школа", "📊 Статистика школи"],
+  ["👨‍🏫 Вчителі", "🎓 Учні"],
+  ["🏆 Конкурси школи", "📈 Аналітика"],
+  ["🔔 Сповіщення", "👤 Мій профіль"],
+  ["🚪 Вийти"],
+]).resize();
+
 // Обирає меню відповідно до ролі користувача.
 function keyboardFor(user) {
   if (ADMIN_ROLES.includes(user.role)) return adminMenuKeyboard;
   if (user.role === "methodist") return methodistMenuKeyboard;
+  if (user.role === "zavuch") return zavuchMenuKeyboard;
   return menuKeyboard;
 }
 
@@ -978,11 +1005,7 @@ bot.hears("📊 Статистика", async (ctx) => {
   await ctx.reply(text, { parse_mode: "Markdown" });
 });
 
-bot.hears("📈 Аналітика", async (ctx) => {
-  const session = await requireMethodist(ctx);
-  if (!session) return;
-  await ctx.reply(await renderAnalytics(session.user), { parse_mode: "Markdown" });
-});
+// Примітка: обробник "📈 Аналітика" визначено нижче (охоплює методиста й завуча).
 
 // --- Інлайн-дії методиста ---
 bot.action(/^m:comps:(\d+)$/, async (ctx) => {
@@ -1262,6 +1285,439 @@ async function handleMethodistFlow(ctx, session, text) {
   return ctx.reply("Скористайтеся меню нижче.", keyboardFor(session.user));
 }
 
+// ============================================================================
+//  ПАНЕЛЬ ЗАВУЧА В БОТІ
+//  Повністю відтворює можливості веб-панелі завуча (src/server.js):
+//  вибір/закріплення школи, статистика школи, керування вчителями
+//  (додавання, підтвердження, видалення) та учнями (додавання, клас,
+//  видалення), перегляд конкурсів школи, аналітика.
+//  Завуч працює лише зі своєю школою; admin/system — з першою наявною.
+// ============================================================================
+
+// Повертає школу, якою керує завуч (для admin/system — перша наявна).
+async function getZavuchSchool(user) {
+  if (zavuchScope(user)) {
+    const r = await pool.query(
+      "SELECT * FROM schools WHERE zavuch_id = $1 ORDER BY id LIMIT 1",
+      [user.id]
+    );
+    return r.rows[0] || null;
+  }
+  const r = await pool.query("SELECT * FROM schools ORDER BY id LIMIT 1");
+  return r.rows[0] || null;
+}
+
+// Пошук користувача за email (для додавання вчителя/учня)
+async function findUserByEmail(email) {
+  const r = await pool.query("SELECT id, email FROM users WHERE email = $1", [
+    (email || "").toLowerCase(),
+  ]);
+  return r.rows[0] || null;
+}
+
+// Картка школи + перелік вільних шкіл (аналог GET /api/zavuch/me)
+async function renderZavuchSchool(user) {
+  const school = await getZavuchSchool(user);
+  if (!school) {
+    // Немає закріпленої школи — пропонуємо обрати вільну
+    const free = await pool.query(
+      `SELECT s.id, s.name, c.name AS city_name, r.name AS region_name
+         FROM schools s
+         JOIN cities c ON c.id = s.city_id
+         JOIN regions r ON r.id = c.region_id
+        WHERE s.zavuch_id IS NULL
+        ORDER BY r.name, c.name, s.name LIMIT 30`
+    );
+    if (free.rowCount === 0) {
+      return { text: "🏫 За вами не закріплено школи, і вільних шкіл наразі немає.", keyboard: undefined };
+    }
+    const buttons = free.rows.map((s) => [
+      Markup.button.callback(`${s.name} (${s.city_name}, ${s.region_name})`.slice(0, 60), `z:pick:${s.id}`),
+    ]);
+    return {
+      text: "🏫 <b>Оберіть школу</b>, якою ви керуватимете:",
+      keyboard: Markup.inlineKeyboard(buttons),
+    };
+  }
+  const info = await pool.query(
+    `SELECT s.*, c.name AS city_name, r.name AS region_name
+       FROM schools s
+       JOIN cities c ON c.id = s.city_id
+       JOIN regions r ON r.id = c.region_id
+      WHERE s.id = $1`,
+    [school.id]
+  );
+  const s = info.rows[0];
+  const lines = [
+    `🏫 <b>${esc(s.name)}</b>`,
+    `📍 ${esc(s.region_name)}, ${esc(s.city_name)}`,
+  ];
+  if (s.address) lines.push(`🗺 ${esc(s.address)}`);
+  return { text: lines.join("\n"), keyboard: undefined };
+}
+
+// Статистика школи (аналог GET /api/zavuch/stats)
+async function zavuchStats(user) {
+  const school = await getZavuchSchool(user);
+  if (!school) return null;
+  const [teachers, confirmed, pending, students, competitions, applications] = await Promise.all([
+    pool.query("SELECT COUNT(*)::int AS c FROM teachers WHERE school_id = $1", [school.id]),
+    pool.query("SELECT COUNT(*)::int AS c FROM teachers WHERE school_id = $1 AND confirmed = true", [school.id]),
+    pool.query("SELECT COUNT(*)::int AS c FROM teachers WHERE school_id = $1 AND confirmed = false", [school.id]),
+    pool.query("SELECT COUNT(*)::int AS c FROM students WHERE school_id = $1", [school.id]),
+    pool.query(
+      `SELECT COUNT(DISTINCT a.competition_id)::int AS c FROM applications a
+        WHERE a.student_id IN (SELECT user_id FROM students WHERE school_id = $1)`,
+      [school.id]
+    ),
+    pool.query(
+      `SELECT COUNT(*)::int AS c FROM applications a
+        WHERE a.student_id IN (SELECT user_id FROM students WHERE school_id = $1)`,
+      [school.id]
+    ),
+  ]);
+  return {
+    school,
+    teachers: teachers.rows[0].c,
+    confirmedTeachers: confirmed.rows[0].c,
+    pendingTeachers: pending.rows[0].c,
+    students: students.rows[0].c,
+    competitions: competitions.rows[0].c,
+    applications: applications.rows[0].c,
+  };
+}
+
+// Список вчителів школи з діями (аналог GET /api/zavuch/teachers)
+async function renderZavuchTeachers(user) {
+  const school = await getZavuchSchool(user);
+  if (!school) return { text: "Спершу оберіть школу (розділ «🏫 Моя школа»).", keyboard: undefined };
+  const r = await pool.query(
+    `SELECT t.id, t.confirmed, u.email, p.full_name
+       FROM teachers t
+       JOIN users u ON u.id = t.user_id
+       LEFT JOIN user_profiles p ON p.user_id = u.id
+      WHERE t.school_id = $1
+      ORDER BY t.confirmed ASC, p.full_name NULLS LAST, u.email LIMIT 40`,
+    [school.id]
+  );
+  const lines = [`<b>👨‍🏫 Вчителі школи</b> — всього: ${r.rowCount}`, ""];
+  const buttons = [];
+  if (r.rowCount === 0) lines.push("Поки що немає вчителів.");
+  for (const t of r.rows) {
+    const name = t.full_name || t.email;
+    lines.push(`${t.confirmed ? "✅" : "⏳"} <b>${esc(name)}</b> — ${esc(t.email)}`);
+    buttons.push([
+      Markup.button.callback(
+        t.confirmed ? `🚫 Зняти #${t.id}` : `✅ Підтвердити #${t.id}`,
+        `z:tconf:${t.id}:${t.confirmed ? 0 : 1}`
+      ),
+      Markup.button.callback(`🗑 #${t.id}`, `z:tdel:${t.id}`),
+    ]);
+  }
+  buttons.push([Markup.button.callback("➕ Додати вчителя", "z:tadd")]);
+  return { text: lines.join("\n"), keyboard: Markup.inlineKeyboard(buttons) };
+}
+
+// Список учнів школи з діями (аналог GET /api/zavuch/students)
+async function renderZavuchStudents(user) {
+  const school = await getZavuchSchool(user);
+  if (!school) return { text: "Спершу оберіть школу (розділ «🏫 Моя школа»).", keyboard: undefined };
+  const r = await pool.query(
+    `SELECT st.id, st.class, u.email, p.full_name,
+            (SELECT COUNT(*)::int FROM applications a WHERE a.student_id = u.id) AS applications
+       FROM students st
+       JOIN users u ON u.id = st.user_id
+       LEFT JOIN user_profiles p ON p.user_id = u.id
+      WHERE st.school_id = $1
+      ORDER BY st.class NULLS LAST, p.full_name NULLS LAST, u.email LIMIT 40`,
+    [school.id]
+  );
+  const lines = [`<b>🎓 Учні школи</b> — всього: ${r.rowCount}`, ""];
+  const buttons = [];
+  if (r.rowCount === 0) lines.push("Поки що немає учнів.");
+  for (const st of r.rows) {
+    const name = st.full_name || st.email;
+    lines.push(`• <b>${esc(name)}</b> — клас ${esc(st.class || "—")} · заявок ${st.applications}`);
+    buttons.push([Markup.button.callback(`🗑 Видалити #${st.id}`, `z:sdel:${st.id}`)]);
+  }
+  buttons.push([Markup.button.callback("➕ Додати учня", "z:sadd")]);
+  return { text: lines.join("\n"), keyboard: Markup.inlineKeyboard(buttons) };
+}
+
+// Конкурси, в яких беруть участь учні школи (аналог GET /api/zavuch/competitions)
+async function renderZavuchCompetitions(user) {
+  const school = await getZavuchSchool(user);
+  if (!school) return "Спершу оберіть школу (розділ «🏫 Моя школа»).";
+  const r = await pool.query(
+    `SELECT c.id, c.title, c.status,
+            COUNT(a.id)::int AS applications,
+            COUNT(*) FILTER (WHERE a.status = 'accepted')::int AS accepted,
+            COUNT(*) FILTER (WHERE a.status = 'rejected')::int AS rejected
+       FROM competitions c
+       JOIN applications a ON a.competition_id = c.id
+      WHERE a.student_id IN (SELECT user_id FROM students WHERE school_id = $1)
+      GROUP BY c.id
+      ORDER BY c.created_at DESC LIMIT 30`,
+    [school.id]
+  );
+  if (r.rowCount === 0) return "🏆 Учні школи ще не беруть участі в конкурсах.";
+  const lines = ["*🏆 Конкурси школи*", ""];
+  for (const c of r.rows) {
+    lines.push(
+      `• #${c.id} ${c.title} — _${COMP_STATUS_LABELS[c.status] || c.status}_\n` +
+        `  заявок: ${c.applications} · прийнято: ${c.accepted} · відхилено: ${c.rejected}`
+    );
+  }
+  return lines.join("\n");
+}
+
+// Аналітика школи
+async function renderZavuchAnalytics(user) {
+  const s = await zavuchStats(user);
+  if (!s) return "Спершу оберіть школу (розділ «🏫 Моя школа»).";
+  const byClass = await pool.query(
+    `SELECT COALESCE(class, '—') AS class, COUNT(*)::int AS c
+       FROM students WHERE school_id = $1
+      GROUP BY class ORDER BY class`,
+    [s.school.id]
+  );
+  const lines = [
+    "*📈 Аналітика школи*",
+    "",
+    `👨‍🏫 Вчителів: ${s.teachers} (підтверджено ${s.confirmedTeachers}, очікує ${s.pendingTeachers})`,
+    `🎓 Учнів: ${s.students}`,
+    `🏆 Конкурсів: ${s.competitions}`,
+    `📝 Заявок: ${s.applications}`,
+    "",
+    "*Учні за класами:*",
+  ];
+  if (byClass.rowCount === 0) lines.push("• немає даних");
+  for (const row of byClass.rows) lines.push(`• ${row.class}: ${row.c}`);
+  return lines.join("\n");
+}
+
+// --- Обробники меню завуча ---
+async function requireZavuch(ctx) {
+  const session = getSession(ctx.chat.id);
+  if (!isZavuch(session)) {
+    await ctx.reply("Цей розділ доступний лише завучу.");
+    return null;
+  }
+  return session;
+}
+
+bot.hears("🏫 Моя школа", async (ctx) => {
+  const session = await requireZavuch(ctx);
+  if (!session) return;
+  const { text, keyboard } = await renderZavuchSchool(session.user);
+  await ctx.reply(text, { parse_mode: "HTML", ...(keyboard || {}) });
+});
+
+bot.hears("📊 Статистика школи", async (ctx) => {
+  const session = await requireZavuch(ctx);
+  if (!session) return;
+  const s = await zavuchStats(session.user);
+  if (!s) return ctx.reply("Спершу оберіть школу (розділ «🏫 Моя школа»).");
+  const text = [
+    `*📊 Статистика — ${s.school.name}*`,
+    "",
+    `👨‍🏫 Вчителів: ${s.teachers}`,
+    `  ✅ підтверджено: ${s.confirmedTeachers}`,
+    `  ⏳ очікує: ${s.pendingTeachers}`,
+    `🎓 Учнів: ${s.students}`,
+    `🏆 Конкурсів: ${s.competitions}`,
+    `📝 Заявок: ${s.applications}`,
+  ].join("\n");
+  await ctx.reply(text, { parse_mode: "Markdown" });
+});
+
+bot.hears("👨‍🏫 Вчителі", async (ctx) => {
+  const session = await requireZavuch(ctx);
+  if (!session) return;
+  const { text, keyboard } = await renderZavuchTeachers(session.user);
+  await ctx.reply(text, { parse_mode: "HTML", ...(keyboard || {}) });
+});
+
+bot.hears("🎓 Учні", async (ctx) => {
+  const session = await requireZavuch(ctx);
+  if (!session) return;
+  const { text, keyboard } = await renderZavuchStudents(session.user);
+  await ctx.reply(text, { parse_mode: "HTML", ...(keyboard || {}) });
+});
+
+bot.hears("🏆 Конкурси школи", async (ctx) => {
+  const session = await requireZavuch(ctx);
+  if (!session) return;
+  await ctx.reply(await renderZavuchCompetitions(session.user), { parse_mode: "Markdown" });
+});
+
+bot.hears("📈 Аналітика", async (ctx) => {
+  const session = getSession(ctx.chat.id);
+  // Методисту — аналітика конкурсів, завучу — аналітика школи
+  if (session.step === "authorized" && session.user?.role === "zavuch") {
+    return ctx.reply(await renderZavuchAnalytics(session.user), { parse_mode: "Markdown" });
+  }
+  if (!isMethodist(session)) return ctx.reply("Цей розділ доступний лише методисту або завучу.");
+  await ctx.reply(await renderAnalytics(session.user), { parse_mode: "Markdown" });
+});
+
+// --- Інлайн-дії завуча ---
+// Закріпити школу за завучем
+bot.action(/^z:pick:(\d+)$/, async (ctx) => {
+  const session = getSession(ctx.chat.id);
+  if (!isZavuch(session)) return ctx.answerCbQuery("Немає доступу");
+  const id = parseInt(ctx.match[1], 10);
+  const s = await pool.query("SELECT * FROM schools WHERE id = $1", [id]);
+  if (s.rowCount === 0) return ctx.answerCbQuery("Школу не знайдено", { show_alert: true });
+  if (zavuchScope(session.user) && s.rows[0].zavuch_id && s.rows[0].zavuch_id !== session.user.id) {
+    return ctx.answerCbQuery("Школа вже має завуча", { show_alert: true });
+  }
+  await pool.query("UPDATE schools SET zavuch_id = $1 WHERE id = $2", [session.user.id, id]);
+  await ctx.answerCbQuery("Школу закріплено");
+  const { text, keyboard } = await renderZavuchSchool(session.user);
+  await ctx.editMessageText(text, { parse_mode: "HTML", ...(keyboard || {}) });
+});
+
+// Підтвердити / зняти підтвердження вчителя
+bot.action(/^z:tconf:(\d+):(0|1)$/, async (ctx) => {
+  const session = getSession(ctx.chat.id);
+  if (!isZavuch(session)) return ctx.answerCbQuery("Немає доступу");
+  const school = await getZavuchSchool(session.user);
+  if (!school) return ctx.answerCbQuery("Школу не визначено", { show_alert: true });
+  const id = parseInt(ctx.match[1], 10);
+  const confirmed = ctx.match[2] === "1";
+  const t = await pool.query("SELECT * FROM teachers WHERE id = $1 AND school_id = $2", [id, school.id]);
+  if (t.rowCount === 0) return ctx.answerCbQuery("Вчителя не знайдено", { show_alert: true });
+  await pool.query("UPDATE teachers SET confirmed = $1 WHERE id = $2", [confirmed, id]);
+  if (confirmed) {
+    await pool.query(
+      "UPDATE users SET role = 'teacher' WHERE id = $1 AND role IN ('guest','teacher')",
+      [t.rows[0].user_id]
+    );
+  }
+  await ctx.answerCbQuery(confirmed ? "Вчителя підтверджено" : "Підтвердження знято");
+  const { text, keyboard } = await renderZavuchTeachers(session.user);
+  await ctx.editMessageText(text, { parse_mode: "HTML", ...(keyboard || {}) });
+});
+
+// Видалити вчителя зі школи
+bot.action(/^z:tdel:(\d+)$/, async (ctx) => {
+  const session = getSession(ctx.chat.id);
+  if (!isZavuch(session)) return ctx.answerCbQuery("Немає доступу");
+  const school = await getZavuchSchool(session.user);
+  if (!school) return ctx.answerCbQuery("Школу не визначено", { show_alert: true });
+  const id = parseInt(ctx.match[1], 10);
+  await pool.query("DELETE FROM teachers WHERE id = $1 AND school_id = $2", [id, school.id]);
+  await ctx.answerCbQuery("Вчителя видалено");
+  const { text, keyboard } = await renderZavuchTeachers(session.user);
+  await ctx.editMessageText(text, { parse_mode: "HTML", ...(keyboard || {}) });
+});
+
+// Видалити учня зі школи
+bot.action(/^z:sdel:(\d+)$/, async (ctx) => {
+  const session = getSession(ctx.chat.id);
+  if (!isZavuch(session)) return ctx.answerCbQuery("Немає доступу");
+  const school = await getZavuchSchool(session.user);
+  if (!school) return ctx.answerCbQuery("Школу не визначено", { show_alert: true });
+  const id = parseInt(ctx.match[1], 10);
+  await pool.query("DELETE FROM students WHERE id = $1 AND school_id = $2", [id, school.id]);
+  await ctx.answerCbQuery("Учня видалено");
+  const { text, keyboard } = await renderZavuchStudents(session.user);
+  await ctx.editMessageText(text, { parse_mode: "HTML", ...(keyboard || {}) });
+});
+
+// Запуск текстових флоу додавання вчителя / учня
+bot.action("z:tadd", async (ctx) => {
+  const session = getSession(ctx.chat.id);
+  if (!isZavuch(session)) return ctx.answerCbQuery("Немає доступу");
+  const school = await getZavuchSchool(session.user);
+  if (!school) return ctx.answerCbQuery("Спершу оберіть школу", { show_alert: true });
+  session.flow = { type: "add_teacher" };
+  await ctx.answerCbQuery();
+  await ctx.reply("➕ Введіть *email* вчителя (користувач має бути зареєстрований):", {
+    parse_mode: "Markdown",
+  });
+});
+
+bot.action("z:sadd", async (ctx) => {
+  const session = getSession(ctx.chat.id);
+  if (!isZavuch(session)) return ctx.answerCbQuery("Немає доступу");
+  const school = await getZavuchSchool(session.user);
+  if (!school) return ctx.answerCbQuery("Спершу оберіть школу", { show_alert: true });
+  session.flow = { type: "add_student", stage: "email" };
+  await ctx.answerCbQuery();
+  await ctx.reply("➕ Введіть *email* учня (користувач має бути зареєстрований):", {
+    parse_mode: "Markdown",
+  });
+});
+
+// Обробка текстових флоу завуча (додавання вчителя/учня)
+async function handleZavuchFlow(ctx, session, text) {
+  const flow = session.flow;
+  const school = await getZavuchSchool(session.user);
+  if (!school) {
+    session.flow = null;
+    return ctx.reply("Школу не визначено. Оберіть її в розділі «🏫 Моя школа».");
+  }
+
+  if (flow.type === "add_teacher") {
+    const user = await findUserByEmail(text);
+    if (!user) return ctx.reply("❌ Користувача з таким email не знайдено. Введіть email ще раз:");
+    const exists = await pool.query(
+      "SELECT id FROM teachers WHERE user_id = $1 AND school_id = $2",
+      [user.id, school.id]
+    );
+    if (exists.rowCount > 0) {
+      session.flow = null;
+      return ctx.reply("Вчитель уже у списку школи.");
+    }
+    await pool.query(
+      "INSERT INTO teachers (user_id, school_id, confirmed) VALUES ($1, $2, false)",
+      [user.id, school.id]
+    );
+    session.flow = null;
+    await ctx.reply("✅ Вчителя додано (очікує підтвердження).");
+    const { text: t, keyboard } = await renderZavuchTeachers(session.user);
+    return ctx.reply(t, { parse_mode: "HTML", ...(keyboard || {}) });
+  }
+
+  if (flow.type === "add_student") {
+    if (flow.stage === "email") {
+      const user = await findUserByEmail(text);
+      if (!user) return ctx.reply("❌ Користувача з таким email не знайдено. Введіть email ще раз:");
+      const exists = await pool.query(
+        "SELECT id FROM students WHERE user_id = $1 AND school_id = $2",
+        [user.id, school.id]
+      );
+      if (exists.rowCount > 0) {
+        session.flow = null;
+        return ctx.reply("Учень уже у списку школи.");
+      }
+      flow.userId = user.id;
+      flow.stage = "class";
+      return ctx.reply("Введіть *клас* учня (або надішліть «-», щоб пропустити):", {
+        parse_mode: "Markdown",
+      });
+    }
+    if (flow.stage === "class") {
+      const klass = text === "-" ? null : text;
+      await pool.query(
+        "INSERT INTO students (user_id, school_id, class) VALUES ($1, $2, $3)",
+        [flow.userId, school.id, klass]
+      );
+      await pool.query("UPDATE users SET role = 'student' WHERE id = $1 AND role = 'guest'", [flow.userId]);
+      session.flow = null;
+      await ctx.reply("✅ Учня додано до школи.");
+      const { text: t, keyboard } = await renderZavuchStudents(session.user);
+      return ctx.reply(t, { parse_mode: "HTML", ...(keyboard || {}) });
+    }
+  }
+
+  // Невідомий флоу — скидаємо
+  session.flow = null;
+  return ctx.reply("Скористайтеся меню нижче.", keyboardFor(session.user));
+}
+
 // Головний обробник тексту — керує кроками авторизації
 bot.on("text", async (ctx) => {
   const session = getSession(ctx.chat.id);
@@ -1271,8 +1727,12 @@ bot.on("text", async (ctx) => {
   if (text.startsWith("/")) return;
 
   try {
-    // Активний багатокроковий флоу методиста (створення конкурсу/секції)
+    // Активний багатокроковий флоу (методист/завуч)
     if (session.step === "authorized" && session.flow) {
+      const flowType = session.flow.type;
+      if (flowType === "add_teacher" || flowType === "add_student") {
+        return await handleZavuchFlow(ctx, session, text);
+      }
       return await handleMethodistFlow(ctx, session, text);
     }
 
