@@ -327,6 +327,23 @@ function zavuchScope(user) {
   return user.role === "zavuch";
 }
 
+// Роль вчителя — керує своїми учнями, подає заявки, дивиться результати.
+const TEACHER_ROLES = ["teacher", "admin", "system"];
+
+// Доступ до функцій вчителя (вчитель + привілейовані admin/system).
+function isTeacher(session) {
+  return (
+    session.step === "authorized" &&
+    session.user &&
+    TEACHER_ROLES.includes(session.user.role)
+  );
+}
+
+// Чи обмежувати вибірку лише власними учнями вчителя (admin/system бачать усе).
+function teacherScope(user) {
+  return user.role === "teacher";
+}
+
 // Опис кожного розділу: як отримати сторінку даних і як показати рядок.
 // Запити повторюють ті самі, що й адмінські ендпоінти в src/server.js.
 const ADMIN_SECTIONS = {
@@ -529,11 +546,23 @@ const zavuchMenuKeyboard = Markup.keyboard([
   ["🚪 Вийти"],
 ]).resize();
 
+// Меню вчителя — повний набір функцій панелі вчителя
+// (учні, подання заявок, конкурси, результати, статистика, аналітика)
+const teacherMenuKeyboard = Markup.keyboard([
+  ["🎓 Мої учні", "📨 Подати учня"],
+  ["🏆 Усі конкурси", "🎯 Мої конкурси"],
+  ["🏅 Результати учнів", "🏫 Школа"],
+  ["📊 Статистика", "📈 Аналітика"],
+  ["🔔 Сповіщення", "👤 Мій профіль"],
+  ["🚪 Вийти"],
+]).resize();
+
 // Обирає меню відповідно до ролі користувача.
 function keyboardFor(user) {
   if (ADMIN_ROLES.includes(user.role)) return adminMenuKeyboard;
   if (user.role === "methodist") return methodistMenuKeyboard;
   if (user.role === "zavuch") return zavuchMenuKeyboard;
+  if (user.role === "teacher") return teacherMenuKeyboard;
   return menuKeyboard;
 }
 
@@ -985,6 +1014,10 @@ bot.hears("🗂 Шаблони", async (ctx) => {
 
 bot.hears("📊 Статистика", async (ctx) => {
   const session = getSession(ctx.chat.id);
+  // Вчителю — його статистика по учнях і заявках
+  if (session.step === "authorized" && session.user?.role === "teacher") {
+    return ctx.reply(await teacherStatsText(session.user), { parse_mode: "Markdown" });
+  }
   // Адмінам показуємо огляд платформи, методисту — його статистику
   if (isAdmin(session)) {
     const details = await buildRoleDetails(session.user);
@@ -1553,7 +1586,10 @@ bot.hears("🏆 Конкурси школи", async (ctx) => {
 
 bot.hears("📈 Аналітика", async (ctx) => {
   const session = getSession(ctx.chat.id);
-  // Методисту — аналітика конкурсів, завучу — аналітика школи
+  // Методисту — аналітика конкурсів, завучу — аналітика школи, вчителю — аналітика учнів
+  if (session.step === "authorized" && session.user?.role === "teacher") {
+    return ctx.reply(await renderTeacherAnalytics(session.user), { parse_mode: "Markdown" });
+  }
   if (session.step === "authorized" && session.user?.role === "zavuch") {
     return ctx.reply(await renderZavuchAnalytics(session.user), { parse_mode: "Markdown" });
   }
@@ -1651,7 +1687,7 @@ bot.action("z:sadd", async (ctx) => {
   });
 });
 
-// Обробка текстових флоу завуча (додавання вчителя/учня)
+// Обробка текстових флоу ��авуча (додавання вчителя/учня)
 async function handleZavuchFlow(ctx, session, text) {
   const flow = session.flow;
   const school = await getZavuchSchool(session.user);
@@ -1718,6 +1754,521 @@ async function handleZavuchFlow(ctx, session, text) {
   return ctx.reply("Скористайтеся меню нижче.", keyboardFor(session.user));
 }
 
+// ============================================================================
+//  ПАНЕЛЬ ВЧИТЕЛЯ В БОТІ
+//  Повністю відтворює можливості веб-панелі вчителя (src/server.js):
+//  мої учні (закріплення за email + клас, відкріплення), усі конкурси,
+//  подання заявки від імені учня (конкурс → учень → секція → назва),
+//  мої конкурси, результати, статистика та аналітика.
+//  Вчитель працює лише зі своїми учнями; admin/system — зі школою.
+// ============================================================================
+
+// Школа, до якої прикріплено вчителя (confirmed = true). Для admin/system — перша.
+async function getTeacherSchool(user) {
+  if (!teacherScope(user)) {
+    const r = await pool.query("SELECT * FROM schools ORDER BY id LIMIT 1");
+    return r.rows[0] || null;
+  }
+  const r = await pool.query(
+    `SELECT s.* FROM schools s
+       JOIN teachers t ON t.school_id = s.id
+      WHERE t.user_id = $1 AND t.confirmed = true
+      ORDER BY s.id LIMIT 1`,
+    [user.id]
+  );
+  return r.rows[0] || null;
+}
+
+// Фільтр вибірки учнів: вчитель — свої учні, admin/system — учні школи.
+function teacherStudentFilter(user, school) {
+  if (!teacherScope(user) && school) return { sql: "school_id = $1", val: [school.id] };
+  return { sql: "teacher_id = $1", val: [user.id] };
+}
+
+// Зведена статистика вчителя (аналог GET /api/teacher/stats)
+async function teacherStats(user) {
+  const school = await getTeacherSchool(user);
+  const f = teacherStudentFilter(user, school);
+  const inStudents = `student_id IN (SELECT user_id FROM students WHERE ${f.sql})`;
+  const [students, apps, accepted, rejected, pending, scored, avg] = await Promise.all([
+    pool.query(`SELECT COUNT(*)::int AS c FROM students WHERE ${f.sql}`, f.val),
+    pool.query(`SELECT COUNT(*)::int AS c FROM applications WHERE ${inStudents}`, f.val),
+    pool.query(`SELECT COUNT(*)::int AS c FROM applications WHERE status = 'accepted' AND ${inStudents}`, f.val),
+    pool.query(`SELECT COUNT(*)::int AS c FROM applications WHERE status = 'rejected' AND ${inStudents}`, f.val),
+    pool.query(`SELECT COUNT(*)::int AS c FROM applications WHERE status = 'submitted' AND ${inStudents}`, f.val),
+    pool.query(
+      `SELECT COUNT(DISTINCT r.application_id)::int AS c FROM results r
+        WHERE r.application_id IN (SELECT id FROM applications WHERE ${inStudents})`,
+      f.val
+    ),
+    pool.query(
+      `SELECT COALESCE(ROUND(AVG(r.score), 2), 0) AS avg FROM results r
+        WHERE r.application_id IN (SELECT id FROM applications WHERE ${inStudents})`,
+      f.val
+    ),
+  ]);
+  return {
+    students: students.rows[0].c,
+    applications: apps.rows[0].c,
+    accepted: accepted.rows[0].c,
+    rejected: rejected.rows[0].c,
+    pending: pending.rows[0].c,
+    scored: scored.rows[0].c,
+    avgScore: Number(avg.rows[0].avg),
+  };
+}
+
+async function teacherStatsText(user) {
+  const s = await teacherStats(user);
+  return [
+    "*📊 Статистика вчителя*",
+    "",
+    `🎓 Моїх учнів: ${s.students}`,
+    `📝 Подано заявок: ${s.applications}`,
+    `✅ Прийнято: ${s.accepted}`,
+    `❌ Відхилено: ${s.rejected}`,
+    `⏳ Очікують: ${s.pending}`,
+    `🏅 Оцінено: ${s.scored}`,
+    `📈 Середній бал: ${s.avgScore}`,
+  ].join("\n");
+}
+
+// Список учнів вчителя з діями (аналог GET /api/teacher/students)
+async function renderTeacherStudents(user) {
+  const school = await getTeacherSchool(user);
+  const f = teacherStudentFilter(user, school);
+  const r = await pool.query(
+    `SELECT st.id, st.class, u.id AS user_id, u.email, p.full_name,
+            (SELECT COUNT(*)::int FROM applications a WHERE a.student_id = u.id) AS applications
+       FROM students st
+       JOIN users u ON u.id = st.user_id
+       LEFT JOIN user_profiles p ON p.user_id = u.id
+      WHERE ${f.sql}
+      ORDER BY st.class NULLS LAST, p.full_name NULLS LAST, u.email LIMIT 40`,
+    f.val
+  );
+  const lines = [`<b>🎓 Мої учні</b> — всього: ${r.rowCount}`, ""];
+  const buttons = [];
+  if (r.rowCount === 0) lines.push("У вас ще немає закріплених учнів.");
+  for (const st of r.rows) {
+    const name = st.full_name || st.email;
+    lines.push(`• <b>${esc(name)}</b> — клас ${esc(st.class || "—")} · заявок ${st.applications}`);
+    buttons.push([Markup.button.callback(`🔓 Відкріпити #${st.id}`.slice(0, 60), `t:sdel:${st.id}`)]);
+  }
+  buttons.push([Markup.button.callback("➕ Закріпити учня", "t:sadd")]);
+  return { text: lines.join("\n"), keyboard: Markup.inlineKeyboard(buttons) };
+}
+
+// Опубліковані конкурси, доступні для подання (аналог GET /api/teacher/competitions)
+async function renderTeacherCompetitions(user) {
+  const r = await pool.query(
+    `SELECT c.id, c.title, c.starts_at, c.ends_at,
+            (SELECT COUNT(*)::int FROM competition_sections s WHERE s.competition_id = c.id) AS sections
+       FROM competitions c
+      WHERE c.status = 'published'
+      ORDER BY c.starts_at NULLS LAST, c.created_at DESC LIMIT 30`
+  );
+  const lines = [`<b>🏆 Усі конкурси</b> — опубліковано: ${r.rowCount}`, ""];
+  const buttons = [];
+  if (r.rowCount === 0) lines.push("Наразі немає опублікованих конкурсів.");
+  for (const c of r.rows) {
+    lines.push(`• #${c.id} <b>${esc(c.title)}</b> — секцій: ${c.sections}`);
+    buttons.push([Markup.button.callback(`📨 Подати учня — ${c.title}`.slice(0, 60), `t:sub:c:${c.id}`)]);
+  }
+  return { text: lines.join("\n"), keyboard: Markup.inlineKeyboard(buttons) };
+}
+
+// Конкурси, у яких беруть участь учні вчителя (аналог GET /api/teacher/my-competitions)
+async function renderTeacherMyCompetitions(user) {
+  // admin/system бачать усі конкурси школи, вчитель — де є його учні
+  const scoped = teacherScope(user);
+  let r;
+  if (scoped) {
+    r = await pool.query(
+      `SELECT c.id, c.title, c.status,
+              COUNT(a.id)::int AS applications,
+              COUNT(*) FILTER (WHERE a.status = 'accepted')::int AS accepted,
+              COUNT(*) FILTER (WHERE a.status = 'rejected')::int AS rejected,
+              COUNT(*) FILTER (WHERE a.status = 'submitted')::int AS pending
+         FROM competitions c
+         JOIN applications a ON a.competition_id = c.id
+        WHERE a.student_id IN (SELECT user_id FROM students WHERE teacher_id = $1)
+        GROUP BY c.id
+        ORDER BY c.created_at DESC LIMIT 30`,
+      [user.id]
+    );
+  } else {
+    const school = await getTeacherSchool(user);
+    if (!school) return "🏫 Школу не визначено.";
+    r = await pool.query(
+      `SELECT c.id, c.title, c.status,
+              COUNT(a.id)::int AS applications,
+              COUNT(*) FILTER (WHERE a.status = 'accepted')::int AS accepted,
+              COUNT(*) FILTER (WHERE a.status = 'rejected')::int AS rejected,
+              COUNT(*) FILTER (WHERE a.status = 'submitted')::int AS pending
+         FROM competitions c
+         JOIN applications a ON a.competition_id = c.id
+        WHERE a.student_id IN (SELECT user_id FROM students WHERE school_id = $1)
+        GROUP BY c.id
+        ORDER BY c.created_at DESC LIMIT 30`,
+      [school.id]
+    );
+  }
+  if (r.rowCount === 0) return "🎯 Ваші учні ще не подавали заявок.";
+  const lines = ["*🎯 Мої конкурси*", ""];
+  for (const c of r.rows) {
+    lines.push(
+      `• #${c.id} ${c.title} — _${COMP_STATUS_LABELS[c.status] || c.status}_\n` +
+        `  заявок: ${c.applications} · ✅ ${c.accepted} · ❌ ${c.rejected} · ⏳ ${c.pending}`
+    );
+  }
+  return lines.join("\n");
+}
+
+// Результати заявок учнів вчителя (аналог GET /api/teacher/results)
+async function renderTeacherResults(user) {
+  const scoped = teacherScope(user);
+  const where = scoped ? "st.teacher_id = $1" : "1=1";
+  const val = scoped ? [user.id] : [];
+  const r = await pool.query(
+    `SELECT a.status,
+            c.title AS competition_title,
+            sec.name AS section_name,
+            p.full_name AS student_name, u.email AS student_email,
+            res.score, res.comment,
+            jp.full_name AS judge_name
+       FROM applications a
+       JOIN students st ON st.user_id = a.student_id
+       JOIN users u ON u.id = a.student_id
+       LEFT JOIN user_profiles p ON p.user_id = u.id
+       JOIN competitions c ON c.id = a.competition_id
+       LEFT JOIN competition_sections sec ON sec.id = a.section_id
+       LEFT JOIN results res ON res.application_id = a.id
+       LEFT JOIN user_profiles jp ON jp.user_id = res.judge_id
+      WHERE ${where}
+      ORDER BY a.created_at DESC LIMIT 20`,
+    val
+  );
+  if (r.rowCount === 0) return "🏅 Поки що немає результатів.";
+  const lines = ["*🏅 Результати учнів*", ""];
+  for (const row of r.rows) {
+    const student = row.student_name || row.student_email;
+    const status = APP_STATUS_LABELS[row.status] || row.status;
+    lines.push(
+      `• ${student} — ${row.competition_title}` +
+        (row.section_name ? ` (${row.section_name})` : "") +
+        `\n  статус: _${status}_ · бал: *${row.score ?? "—"}*` +
+        (row.judge_name ? ` · журі: ${row.judge_name}` : "")
+    );
+  }
+  return lines.join("\n");
+}
+
+// Картка школи вчителя + статус підтвердження (аналог GET /api/teacher/me)
+async function renderTeacherSchool(user) {
+  const school = await getTeacherSchool(user);
+  if (!school) {
+    return "🏫 Вас ще не закріплено за школою. Зверніться до завуча вашої школи.";
+  }
+  const info = await pool.query(
+    `SELECT s.name, c.name AS city_name, r.name AS region_name, s.address
+       FROM schools s
+       JOIN cities c ON c.id = s.city_id
+       JOIN regions r ON r.id = c.region_id
+      WHERE s.id = $1`,
+    [school.id]
+  );
+  const s = info.rows[0];
+  let confirmed = !teacherScope(user);
+  if (teacherScope(user)) {
+    const t = await pool.query(
+      "SELECT confirmed FROM teachers WHERE user_id = $1 ORDER BY id LIMIT 1",
+      [user.id]
+    );
+    confirmed = t.rows[0]?.confirmed === true;
+  }
+  const lines = [
+    `🏫 <b>${esc(s.name)}</b>`,
+    `📍 ${esc(s.region_name)}, ${esc(s.city_name)}`,
+  ];
+  if (s.address) lines.push(`🗺 ${esc(s.address)}`);
+  lines.push("");
+  lines.push(confirmed ? "✅ Ваш статус вчителя підтверджено." : "⏳ Очікує підтвердження завучем.");
+  return lines.join("\n");
+}
+
+// Аналітика вчителя (аналог сторінки «Аналітика»)
+async function renderTeacherAnalytics(user) {
+  const s = await teacherStats(user);
+  const school = await getTeacherSchool(user);
+  const f = teacherStudentFilter(user, school);
+  const byClass = await pool.query(
+    `SELECT COALESCE(class, '—') AS class, COUNT(*)::int AS c
+       FROM students WHERE ${f.sql}
+      GROUP BY class ORDER BY class`,
+    f.val
+  );
+  const lines = [
+    "*📈 Аналітика вчителя*",
+    "",
+    `🎓 Моїх учнів: ${s.students}`,
+    `📝 Подано заявок: ${s.applications}`,
+    `✅ Прийнято: ${s.accepted}`,
+    `❌ Відхилено: ${s.rejected}`,
+    `⏳ Очікують розгляду: ${s.pending}`,
+    `🏅 Оцінено: ${s.scored}`,
+    `📊 Середній бал: ${s.avgScore}`,
+    "",
+    "*Учні за класами:*",
+  ];
+  if (byClass.rowCount === 0) lines.push("• немає даних");
+  for (const row of byClass.rows) lines.push(`• ${row.class}: ${row.c}`);
+  return lines.join("\n");
+}
+
+// Список учнів як інлайн-кнопки для вибору при поданні заявки
+async function renderTeacherStudentPicker(user, competitionId) {
+  const school = await getTeacherSchool(user);
+  const f = teacherStudentFilter(user, school);
+  const r = await pool.query(
+    `SELECT u.id AS user_id, u.email, p.full_name, st.class
+       FROM students st
+       JOIN users u ON u.id = st.user_id
+       LEFT JOIN user_profiles p ON p.user_id = u.id
+      WHERE ${f.sql}
+      ORDER BY p.full_name NULLS LAST, u.email LIMIT 40`,
+    f.val
+  );
+  if (r.rowCount === 0) {
+    return { text: "У вас ще немає учнів. Спершу закріпіть учня в розділі «🎓 Мої учні».", keyboard: undefined };
+  }
+  const buttons = r.rows.map((s) => [
+    Markup.button.callback(
+      `${s.full_name || s.email}${s.class ? " — " + s.class : ""}`.slice(0, 60),
+      `t:sub:s:${competitionId}:${s.user_id}`
+    ),
+  ]);
+  return { text: "Оберіть учня, якого подаєте на конкурс:", keyboard: Markup.inlineKeyboard(buttons) };
+}
+
+// Вибір секції конкурсу при поданні (0 = без секції)
+async function renderTeacherSectionPicker(competitionId, studentUserId) {
+  const r = await pool.query(
+    "SELECT id, name FROM competition_sections WHERE competition_id = $1 ORDER BY name",
+    [competitionId]
+  );
+  const buttons = r.rows.map((s) => [
+    Markup.button.callback(s.name.slice(0, 60), `t:sub:sec:${competitionId}:${studentUserId}:${s.id}`),
+  ]);
+  buttons.push([Markup.button.callback("Без секції", `t:sub:sec:${competitionId}:${studentUserId}:0`)]);
+  return { text: "Оберіть секцію конкурсу:", keyboard: Markup.inlineKeyboard(buttons) };
+}
+
+// --- Обробники меню вчителя ---
+async function requireTeacher(ctx) {
+  const session = getSession(ctx.chat.id);
+  if (!isTeacher(session)) {
+    await ctx.reply("Цей розділ доступний лише вчителю.");
+    return null;
+  }
+  return session;
+}
+
+bot.hears("🎓 Мої учні", async (ctx) => {
+  const session = await requireTeacher(ctx);
+  if (!session) return;
+  const { text, keyboard } = await renderTeacherStudents(session.user);
+  await ctx.reply(text, { parse_mode: "HTML", ...(keyboard || {}) });
+});
+
+bot.hears("📨 Подати учня", async (ctx) => {
+  const session = await requireTeacher(ctx);
+  if (!session) return;
+  const { text, keyboard } = await renderTeacherCompetitions(session.user);
+  await ctx.reply(text, { parse_mode: "HTML", ...(keyboard || {}) });
+});
+
+bot.hears("🏆 Усі конкурси", async (ctx) => {
+  const session = await requireTeacher(ctx);
+  if (!session) return;
+  const { text, keyboard } = await renderTeacherCompetitions(session.user);
+  await ctx.reply(text, { parse_mode: "HTML", ...(keyboard || {}) });
+});
+
+bot.hears("🎯 Мої конкурси", async (ctx) => {
+  const session = await requireTeacher(ctx);
+  if (!session) return;
+  await ctx.reply(await renderTeacherMyCompetitions(session.user), { parse_mode: "Markdown" });
+});
+
+bot.hears("🏅 Результати учнів", async (ctx) => {
+  const session = await requireTeacher(ctx);
+  if (!session) return;
+  await ctx.reply(await renderTeacherResults(session.user), { parse_mode: "Markdown" });
+});
+
+bot.hears("🏫 Школа", async (ctx) => {
+  const session = await requireTeacher(ctx);
+  if (!session) return;
+  await ctx.reply(await renderTeacherSchool(session.user), { parse_mode: "HTML" });
+});
+
+// --- Інлайн-дії вчителя ---
+// Запуск флоу закріплення учня (email → клас)
+bot.action("t:sadd", async (ctx) => {
+  const session = getSession(ctx.chat.id);
+  if (!isTeacher(session)) return ctx.answerCbQuery("Немає доступу");
+  const school = await getTeacherSchool(session.user);
+  if (!school) return ctx.answerCbQuery("Вас не закріплено за школою", { show_alert: true });
+  session.flow = { type: "add_teacher_student", stage: "email" };
+  await ctx.answerCbQuery();
+  await ctx.reply("➕ Введіть *email* учня (він має бути зареєстрований на платформі):", {
+    parse_mode: "Markdown",
+  });
+});
+
+// Відкріпити учня від себе (не видаляє зі школи)
+bot.action(/^t:sdel:(\d+)$/, async (ctx) => {
+  const session = getSession(ctx.chat.id);
+  if (!isTeacher(session)) return ctx.answerCbQuery("Немає доступу");
+  const id = parseInt(ctx.match[1], 10);
+  const r = await pool.query(
+    "UPDATE students SET teacher_id = NULL WHERE id = $1 AND teacher_id = $2 RETURNING id",
+    [id, session.user.id]
+  );
+  if (r.rowCount === 0) return ctx.answerCbQuery("Учня не знайдено серед ваших", { show_alert: true });
+  await ctx.answerCbQuery("Учня відкріплено");
+  const { text, keyboard } = await renderTeacherStudents(session.user);
+  await ctx.editMessageText(text, { parse_mode: "HTML", ...(keyboard || {}) });
+});
+
+// Крок 1 подання: обрано конкурс → показати учнів
+bot.action(/^t:sub:c:(\d+)$/, async (ctx) => {
+  const session = getSession(ctx.chat.id);
+  if (!isTeacher(session)) return ctx.answerCbQuery("Немає доступу");
+  const cid = parseInt(ctx.match[1], 10);
+  const comp = await pool.query("SELECT status FROM competitions WHERE id = $1", [cid]);
+  if (comp.rowCount === 0 || comp.rows[0].status !== "published") {
+    return ctx.answerCbQuery("Конкурс недоступний для подання", { show_alert: true });
+  }
+  const { text, keyboard } = await renderTeacherStudentPicker(session.user, cid);
+  await ctx.answerCbQuery();
+  await ctx.reply(text, keyboard || {});
+});
+
+// Крок 2 подання: обрано учня → показати секції (або одразу назву, якщо секцій немає)
+bot.action(/^t:sub:s:(\d+):(\d+)$/, async (ctx) => {
+  const session = getSession(ctx.chat.id);
+  if (!isTeacher(session)) return ctx.answerCbQuery("Немає доступу");
+  const cid = parseInt(ctx.match[1], 10);
+  const sid = parseInt(ctx.match[2], 10);
+  const sections = await pool.query(
+    "SELECT COUNT(*)::int AS c FROM competition_sections WHERE competition_id = $1",
+    [cid]
+  );
+  await ctx.answerCbQuery();
+  if (sections.rows[0].c === 0) {
+    // Секцій немає — переходимо до вводу назви роботи
+    session.flow = { type: "submit_app", competitionId: cid, studentId: sid, sectionId: null };
+    return ctx.reply("Введіть *назву роботи* учня (або надішліть «-», щоб пропустити):", {
+      parse_mode: "Markdown",
+    });
+  }
+  const { text, keyboard } = await renderTeacherSectionPicker(cid, sid);
+  await ctx.reply(text, keyboard || {});
+});
+
+// Крок 3 подання: обрано секцію → запит назви роботи
+bot.action(/^t:sub:sec:(\d+):(\d+):(\d+)$/, async (ctx) => {
+  const session = getSession(ctx.chat.id);
+  if (!isTeacher(session)) return ctx.answerCbQuery("Немає доступу");
+  const cid = parseInt(ctx.match[1], 10);
+  const sid = parseInt(ctx.match[2], 10);
+  const secId = parseInt(ctx.match[3], 10) || null;
+  session.flow = { type: "submit_app", competitionId: cid, studentId: sid, sectionId: secId };
+  await ctx.answerCbQuery();
+  await ctx.reply("Введіть *назву роботи* учня (або надішліть «-», щоб пропустити):", {
+    parse_mode: "Markdown",
+  });
+});
+
+// Обробка текстових флоу вчителя (закріплення учня, подання заявки)
+async function handleTeacherFlow(ctx, session, text) {
+  const flow = session.flow;
+
+  if (flow.type === "add_teacher_student") {
+    const school = await getTeacherSchool(session.user);
+    if (!school) {
+      session.flow = null;
+      return ctx.reply("Вас не закріплено за школою.");
+    }
+    if (flow.stage === "email") {
+      if (!isValidEmail(text)) return ctx.reply("❌ Некоректний email. Введіть ще раз:");
+      const user = await findUserByEmail(text);
+      if (!user) return ctx.reply("❌ Користувача з таким email не знайдено. Введіть ще раз:");
+      flow.userId = user.id;
+      flow.stage = "class";
+      return ctx.reply("Введіть *клас* учня (або надішліть «-», щоб пропустити):", {
+        parse_mode: "Markdown",
+      });
+    }
+    if (flow.stage === "class") {
+      const klass = text === "-" ? null : text;
+      const existing = await pool.query(
+        "SELECT id FROM students WHERE user_id = $1 AND school_id = $2",
+        [flow.userId, school.id]
+      );
+      if (existing.rowCount > 0) {
+        await pool.query(
+          "UPDATE students SET teacher_id = $1, class = COALESCE($2, class) WHERE id = $3",
+          [session.user.id, klass, existing.rows[0].id]
+        );
+      } else {
+        await pool.query(
+          "INSERT INTO students (user_id, school_id, class, teacher_id) VALUES ($1,$2,$3,$4)",
+          [flow.userId, school.id, klass, session.user.id]
+        );
+      }
+      await pool.query("UPDATE users SET role = 'student' WHERE id = $1 AND role = 'guest'", [flow.userId]);
+      session.flow = null;
+      await ctx.reply("✅ Учня закріплено за вами.");
+      const { text: t, keyboard } = await renderTeacherStudents(session.user);
+      return ctx.reply(t, { parse_mode: "HTML", ...(keyboard || {}) });
+    }
+  }
+
+  if (flow.type === "submit_app") {
+    // Перевірка, що учень закріплений за вчителем (admin/system — пропускаємо)
+    if (teacherScope(session.user)) {
+      const own = await pool.query(
+        "SELECT id FROM students WHERE user_id = $1 AND teacher_id = $2",
+        [flow.studentId, session.user.id]
+      );
+      if (own.rowCount === 0) {
+        session.flow = null;
+        return ctx.reply("Цей учень не закріплений за вами.");
+      }
+    }
+    const comp = await pool.query("SELECT status FROM competitions WHERE id = $1", [flow.competitionId]);
+    if (comp.rowCount === 0 || comp.rows[0].status !== "published") {
+      session.flow = null;
+      return ctx.reply("Подання можливе лише до опублікованих конкурсів.");
+    }
+    const title = text === "-" ? null : text.trim() || null;
+    const ins = await pool.query(
+      `INSERT INTO applications (competition_id, student_id, section_id, title, status)
+       VALUES ($1,$2,$3,$4,'submitted') RETURNING id`,
+      [flow.competitionId, flow.studentId, flow.sectionId, title]
+    );
+    session.flow = null;
+    return ctx.reply(`✅ Заявку подано (заявка #${ins.rows[0].id}).`, keyboardFor(session.user));
+  }
+
+  // Невідомий флоу — скидаємо
+  session.flow = null;
+  return ctx.reply("Скористайтеся меню нижче.", keyboardFor(session.user));
+}
+
 // Головний обробник тексту — керує кроками авторизації
 bot.on("text", async (ctx) => {
   const session = getSession(ctx.chat.id);
@@ -1732,6 +2283,9 @@ bot.on("text", async (ctx) => {
       const flowType = session.flow.type;
       if (flowType === "add_teacher" || flowType === "add_student") {
         return await handleZavuchFlow(ctx, session, text);
+      }
+      if (flowType === "add_teacher_student" || flowType === "submit_app") {
+        return await handleTeacherFlow(ctx, session, text);
       }
       return await handleMethodistFlow(ctx, session, text);
     }
