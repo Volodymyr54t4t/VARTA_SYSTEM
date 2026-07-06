@@ -123,7 +123,8 @@ async function buildRoleDetails(user) {
 
   switch (user.role) {
     case "admin":
-    case "system": {
+    case "system":
+    case "methodist": {
       const totals = await pool.query(`
         SELECT
           (SELECT COUNT(*)::int FROM users)         AS users,
@@ -145,30 +146,31 @@ async function buildRoleDetails(user) {
       for (const row of byRole.rows) {
         lines.push(`• ${ROLE_LABELS[row.role] || row.role}: ${row.c}`);
       }
-      break;
-    }
 
-    case "methodist": {
-      const comps = await pool.query(
-        `SELECT id, title, status, starts_at, ends_at
-         FROM competitions WHERE methodist_id = $1
-         ORDER BY created_at DESC LIMIT 10`,
-        [user.id]
-      );
-      lines.push(`*Ваші конкурси* (${comps.rowCount})`);
-      if (comps.rowCount === 0) lines.push("• Поки що немає створених конкурсів.");
-      for (const c of comps.rows) {
-        lines.push(`• #${c.id} ${c.title} — _${c.status}_`);
+      // Додатково для методиста — його власні конкурси та заявки в них.
+      if (user.role === "methodist") {
+        const comps = await pool.query(
+          `SELECT id, title, status, starts_at, ends_at
+           FROM competitions WHERE methodist_id = $1
+           ORDER BY created_at DESC LIMIT 10`,
+          [user.id]
+        );
+        lines.push("");
+        lines.push(`*Ваші конкурси* (${comps.rowCount})`);
+        if (comps.rowCount === 0) lines.push("• Поки що немає створених конкурсів.");
+        for (const c of comps.rows) {
+          lines.push(`• #${c.id} ${c.title} — _${c.status}_`);
+        }
+        const apps = await pool.query(
+          `SELECT COUNT(*)::int AS c
+           FROM applications a
+           JOIN competitions comp ON comp.id = a.competition_id
+           WHERE comp.methodist_id = $1`,
+          [user.id]
+        );
+        lines.push("");
+        lines.push(`Загалом заявок у ваших конкурсах: ${apps.rows[0].c}`);
       }
-      const apps = await pool.query(
-        `SELECT COUNT(*)::int AS c
-         FROM applications a
-         JOIN competitions comp ON comp.id = a.competition_id
-         WHERE comp.methodist_id = $1`,
-        [user.id]
-      );
-      lines.push("");
-      lines.push(`Загалом заявок у ваших конкурсах: ${apps.rows[0].c}`);
       break;
     }
 
@@ -293,11 +295,15 @@ function esc(s) {
     .replace(/>/g, "&gt;");
 }
 
+// Ролі з повним доступом до всіх функцій платформи в боті.
+// Методист прирівняний до адміністратора — має ті самі можливості.
+const FULL_ACCESS_ROLES = ["admin", "system", "methodist"];
+
 function isAdmin(session) {
   return (
     session.step === "authorized" &&
     session.user &&
-    ["admin", "system"].includes(session.user.role)
+    FULL_ACCESS_ROLES.includes(session.user.role)
   );
 }
 
@@ -484,9 +490,10 @@ const adminMenuKeyboard = Markup.keyboard([
   ["🚪 Вийти"],
 ]).resize();
 
-// Обирає меню відповідно до ролі користувача
+// Обирає меню відповідно до ролі користувача.
+// Методист бачить те саме розширене меню, що й адміністратор.
 function keyboardFor(user) {
-  return ["admin", "system"].includes(user.role) ? adminMenuKeyboard : menuKeyboard;
+  return FULL_ACCESS_ROLES.includes(user.role) ? adminMenuKeyboard : menuKeyboard;
 }
 
 // ----------------------------------------------------------------------------
@@ -593,7 +600,7 @@ bot.on("text", async (ctx) => {
 
     if (session.step === "await_password") {
       const password = text;
-      // Прибираємо повідомлення з паролем задля безпеки
+      // Прибираємо повідомлення з парол��м задля безпеки
       ctx.deleteMessage(ctx.message.message_id).catch(() => {});
 
       const result = await authenticate(session.email, password);

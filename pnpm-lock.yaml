@@ -15,7 +15,7 @@ importers:
         specifier: ^1.4.7
         version: 1.4.7
       dotenv:
-        specifier: ^16.4.5
+        specifier: ^16.6.1
         version: 16.6.1
       express:
         specifier: ^4.21.2
@@ -27,7 +27,7 @@ importers:
         specifier: ^2.2.0
         version: 2.2.0
       pg:
-        specifier: ^8.13.1
+        specifier: ^8.22.0
         version: 8.22.0
       telegraf:
         specifier: ^4.16.3
